@@ -1,0 +1,57 @@
+# Docker Compose for the Cold Archive Reader.
+#
+#   docker compose up --build -d          # start the API on http://localhost:8000
+#   docker compose ps                      # check health
+#   bash examples/api_examples.sh          # run the three scenario examples on host
+#
+# Optional: run the example script inside a curl container on the compose network:
+#   docker compose --profile examples run --rm examples
+services:
+  cold-archive-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: cold-archive-reader:1.0.0
+    container_name: cold-archive-api
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      # Inside the container the bind mount is the data root.
+      ARCHIVE_DATA_DIR: /data
+      # Per-request spool files (container-local, deleted after each response).
+      SPOOL_DIR: /tmp/spool
+      HOST: 0.0.0.0
+      PORT: "8000"
+      ARCHIVE_BLOCK_SIZE: "131072"
+    volumes:
+      # Archives are fixed/immutable: mount read-only. The service never writes
+      # under /data; all scratch output goes to SPOOL_DIR.
+      - ./data:/data:ro
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; r=urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3); sys.exit(0 if r.status == 200 else 1)"
+      interval: 10s
+      timeout: 5s
+      start_period: 5s
+      retries: 5
+
+  # Optional one-shot example runner (not started by plain `docker compose up`).
+  examples:
+    image: curlimages/curl:8.11.1
+    profiles: ["examples"]
+    depends_on:
+      cold-archive-api:
+        condition: service_healthy
+    environment:
+      BASE_URL: http://cold-archive-api:8000
+      DATA_DIR: /data
+      OUT_DIR: /tmp/examples-out
+    volumes:
+      - ./examples:/examples:ro
+      - ./data:/data:ro
+    # The script is POSIX-sh compatible (also runs under bash on the host).
+    entrypoint: ["sh", "/examples/api_examples.sh"]

@@ -1,0 +1,5 @@
+# Runtime dependencies for the Cold Archive Reader service.
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+# FastAPI 0.115 line is verified against Pydantic v2 (tested with 2.14.x).
+pydantic>=2.7,<3

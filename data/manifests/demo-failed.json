@@ -1,0 +1,96 @@
+{
+  "version": 1,
+  "layout": "stripe-2d1p-v1",
+  "archive_id": "demo-failed",
+  "original_length": 1000000,
+  "slice_length": 131072,
+  "stripe_count": 4,
+  "source_sha256": "7e5dbbde54f58c10c4c8b828abf4696413a9e9c6e6dcb24ed3e4dd8117d7bad0",
+  "created_at": "2026-12-04T08:12:21.094379+00:00",
+  "slices": [
+    {
+      "stripe": 0,
+      "role": "data0",
+      "length": 131072,
+      "sha256": "334945068518ec82a8726e8cf66bb60ebaeb7bcfd2fd11d66e2342029869c915",
+      "file": "stripe-00000-data0.bin"
+    },
+    {
+      "stripe": 0,
+      "role": "data1",
+      "length": 131072,
+      "sha256": "7f707e8ac44bf45a279271bf4b786cbc44fc450fe7d11dbf55e24f97d2191413",
+      "file": "stripe-00000-data1.bin"
+    },
+    {
+      "stripe": 0,
+      "role": "parity",
+      "length": 131072,
+      "sha256": "540f740cab6380628da21681ec43511d01046c6253607eb9dff2fd03bbf160e0",
+      "file": "stripe-00000-parity.bin"
+    },
+    {
+      "stripe": 1,
+      "role": "data0",
+      "length": 131072,
+      "sha256": "19f9ee736fdd8a716a3800407cabd05fc9898aa6b77e07be15cc7a0422d2bb68",
+      "file": "stripe-00001-data0.bin"
+    },
+    {
+      "stripe": 1,
+      "role": "data1",
+      "length": 131072,
+      "sha256": "5e58cfa6c3be31b5b96fd267421429ee13755c886513a0a974002a1024c9294c",
+      "file": "stripe-00001-data1.bin"
+    },
+    {
+      "stripe": 1,
+      "role": "parity",
+      "length": 131072,
+      "sha256": "0fede0ae3125e9f9d6c645833f0d050fcab03b5f2a39b4762fae9a3236b26567",
+      "file": "stripe-00001-parity.bin"
+    },
+    {
+      "stripe": 2,
+      "role": "data0",
+      "length": 131072,
+      "sha256": "50bccd48233582ba97aa0d48ddd3951c1cee6e62b22a14b1d730073d880127ad",
+      "file": "stripe-00002-data0.bin"
+    },
+    {
+      "stripe": 2,
+      "role": "data1",
+      "length": 131072,
+      "sha256": "a58833ae38652f7127876222ff1aec25a47c469ebae30483c7b893b2e1910c6e",
+      "file": "stripe-00002-data1.bin"
+    },
+    {
+      "stripe": 2,
+      "role": "parity",
+      "length": 131072,
+      "sha256": "900356585522de632bd90d5ac34775f00daf52b887c20ce5bcecd1b85bafebcc",
+      "file": "stripe-00002-parity.bin"
+    },
+    {
+      "stripe": 3,
+      "role": "data0",
+      "length": 131072,
+      "sha256": "e1d5a553f474e093bf8c636745ca98fbcfd823967a90713e6eae4f57b8313714",
+      "file": "stripe-00003-data0.bin"
+    },
+    {
+      "stripe": 3,
+      "role": "data1",
+      "length": 131072,
+      "sha256": "74d4ab671a2ee31136f667dc766d5181cb2a7a6de2cea98e97164c5657fda9fe",
+      "file": "stripe-00003-data1.bin"
+    },
+    {
+      "stripe": 3,
+      "role": "parity",
+      "length": 131072,
+      "sha256": "696b0f6375e85f000a87a53495df0956ca700af13fdd91af10b1c656fb7c4cef",
+      "file": "stripe-00003-parity.bin"
+    }
+  ]
+}

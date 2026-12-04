@@ -1,0 +1,23 @@
+# Version control / IDE
+.git
+.gitignore
+.vscode
+.idea
+
+# Python virtualenvs and caches
+.venv
+venv
+__pycache__
+*.py[cod]
+.pytest_cache
+.ruff_cache
+.mypy_cache
+
+# Test / scratch output
+/tmp
+*.tmp
+examples/out
+
+# The data tree is bind-mounted by docker-compose; it is not copied into the
+# image (the image only contains the application code).
+data

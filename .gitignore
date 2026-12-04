@@ -1,0 +1,19 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Local spool / scratch (never commit request spools)
+data/.spool/
+*.spool
+
+# OS / editor
+.DS_Store
+*.swp
+
+# Keep the seeded cold-archive dataset under data/ tracked as the demo fixture.
