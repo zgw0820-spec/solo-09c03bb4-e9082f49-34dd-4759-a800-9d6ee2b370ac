@@ -10,6 +10,12 @@ SHA-256**。
 凑不齐，整个请求返回结构化错误和**第一个不可恢复的逻辑字节偏移**，绝不返回半段录像。
 组装过程按固定块流式进行并写入私有 spool 文件，**工作内存不随请求长度增长**。
 
+此外提供**剪辑交接档发布 API**（`POST /publish`）：把多份普通冷档中选定的
+字节段按交接顺序登记为一个新档号（允许同段重复、只引用普通冷档、不另存
+录像），发布为 `data/compilations/<新档号>.json`；重启后仍可用同一个
+`/read` 按新档号跨源跨段取字节。源清单漂移或任一片不可恢复时，报新档内
+首个取不到的偏移且不发部分数据。详见第 3 节「剪辑交接档」。
+
 ---
 
 ## 1. 快速开始（Docker Compose，推荐）
@@ -23,7 +29,9 @@ docker compose ps
 curl -s http://localhost:8000/health
 ```
 
-然后在宿主机跑三个关键场景的示例（脚本自带字节级校验）：
+然后在宿主机跑示例脚本（脚本自带字节级校验），覆盖直读、坏片恢复、恢复失败、
+越界，以及**交接档发布与跨段取档**（脚本会发布 `demo-handover-v1` 并逐字节
+校验跨源拼接）：
 
 ```bash
 bash examples/api_examples.sh
@@ -44,8 +52,12 @@ docker compose down
 服务监听 `http://localhost:8000`，交互式 API 文档在 `http://localhost:8000/docs`
 （FastAPI 自动生成）。
 
-> 数据卷 `./data` 以 **只读** 挂进容器；请求的临时组装文件写容器内 `/tmp/spool`，
-> 响应发送后立即删除，档案本身不会被服务修改。
+> 冷档数据卷 `./data` 以 **只读** 挂进容器；请求的临时组装文件写容器内 `/tmp/spool`，
+> 响应发送后立即删除，冷档条带/清单本身不会被服务修改。唯一例外是
+> `./data/compilations`——发布交接档只在这里写很小的 JSON 引用文档
+> （见第 3 节「剪辑交接档」），Compose 把该子目录单独以读写嵌套挂载到
+> `/data/compilations`（`HANDOVER_DIR`），因此发布的新档号在容器重启、
+> `docker compose down/up` 后仍然可用。
 
 ## 2. 本地直接运行（无 Docker 时）
 
@@ -118,7 +130,128 @@ range_out_of_bounds`。
 
 `unrecoverable_slice` 的 `reason` 取值：`helper_slice_missing`、
 `helper_length_invalid`、`helper_checksum_failed`、`helper_truncated_read`、
-`recovery_read_error`、`reconstructed_checksum_failed`、`spool_size_mismatch`。
+`recovery_read_error`、`reconstructed_checksum_failed`、`spool_size_mismatch`；
+交接档读取另有 `source_manifest_missing`、`source_manifest_mismatch`
+（见下节）。
+
+### 剪辑交接档（发布 API 与跨段读取）
+
+剪辑组把几份普通冷档里选好的字节段，按交接顺序拼成一份素材交接。交接档
+**不另存录像**：发布只写一份很小的 JSON 引用文档到
+`data/compilations/<新档号>.json`，内容是有序段 `{source_id, offset, length}`；
+同一段允许重复出现。交接档的逻辑长度等于各段长度之和，之后用普通的
+`GET /read?archive_id=<新档号>` 即可按交接顺序跨源、跨段取字节，返回体与
+“把各源区间按序拼接”逐字节一致。
+
+**1) 发布**（新档号 + 有序源段）：
+
+```bash
+curl -sS -X POST http://localhost:8000/publish \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "archive_id": "demo-handover-v1",
+    "segments": [
+      {"source_id": "demo",         "offset": 100000, "length": 50000},
+      {"source_id": "demo-recover", "offset": 262144, "length": 131072},
+      {"source_id": "demo",         "offset": 100000, "length": 50000},
+      {"source_id": "demo-failed",  "offset": 0,      "length": 4096}
+    ]
+  }'
+```
+
+这份四段交接档总长 235168（= 50000 + 131072 + 50000 + 4096），包含一次
+`demo-recover` 坏片 XOR 恢复和一段重复段；`examples/api_examples.sh`
+场景 5–7 会自动发布它并逐字节校验。
+
+发布路由别名（同一处理函数）：`POST /api/publish`、`POST /api/v1/publish`、
+`POST /v1/publish`、`POST /handover/publish`、`POST /api/handover/publish`、
+`POST /api/v1/handover/publish`、`POST /handovers`、`POST /v1/handovers`。
+字段别名：新档号也可写 `new_archive_id` / `new_id` / `handover_id` /
+`id` / `archive` / `name`；段列表也可写 `items` / `clips` / `parts` /
+`ranges`；源档号也可写 `source_archive_id` / `archive_id` / `source`；
+偏移也可写 `start` / `start_byte`；长度也可写 `len` / `size`。档号只允许
+不含路径分隔符/控制字符的安全单段名（最长 128）。
+
+成功返回 `200`：
+
+```json
+{
+  "ok": true, "published": true,
+  "archive_id": "demo-handover-v1", "kind": "cold-handover-v1",
+  "segment_count": 4, "original_length": 235168,
+  "sources": ["demo", "demo-recover", "demo-failed"],
+  "document": "/workspace/data/compilations/demo-handover-v1.json",
+  "read": "/read?archive_id=demo-handover-v1&offset=0&length=235168",
+  "segments": [{"segment_index": 0, "offset": 0, "length": 50000, "end": 50000}, "..."]
+}
+```
+
+文档落盘后立即在本进程可读写；**重启服务（或重启 Compose 容器）后扫描
+`data/compilations/*.json` 重新加载，新档号依旧可用**。
+
+**整份校验、原子发布**：先校验全部条件，最后才用临时文件 + 原子替换写出
+唯一文档；任一条件不满足都不发布任何内容：
+
+| HTTP | `code` | 触发条件 | 关键 extra |
+|---|---|---|---|
+| `422` | `invalid_parameter` | 缺新档号/段列表为空或非数组、段字段缺失/非整数、`offset<0`、`length<=0`、档号含 `/`、`\` 或控制字符 | `detail` 校验明细、`segment_index` |
+| `409` | `archive_id_taken` | 新档号已被普通冷档（`data/manifests/<id>.json`）或已有交接档（`data/compilations/<id>.json`）占用 | `occupied_by` = `cold_archive`/`handover` |
+| `404` | `source_archive_not_found` | 任一段源档不存在、清单损坏/不符合条带布局，或源档号其实是另一个交接档（**只引用普通冷档**） | `source_id`、`segment_index`、`available` |
+| `400` | `segment_range_out_of_bounds` | 任一段 `offset + length > 源档 original_length` | `source_id`、`segment_index`、`original_length`、`requested_end` |
+
+**2) 跨段取档**（接口与普通冷档完全相同，`offset/length` 是新档坐标）：
+
+```bash
+# 整份交接素材（235168 = 50000 + 131072 + 50000 + 4096）
+curl -sS -D handover.hdr -o handover.bin \
+  'http://localhost:8000/read?archive_id=demo-handover-v1&offset=0&length=235168'
+sha256sum handover.bin   # 与响应头 X-Payload-SHA256 一致
+
+# 跨交接段边界的子区间：新档坐标 [49500, 51500)
+# = 第 0 段末尾 500B(demo[149500:150000]) + 第 1 段开头 1500B(demo-recover[262144:263644])
+curl -sS -D cross.hdr -o cross.bin \
+  'http://localhost:8000/read?archive_id=demo-handover-v1&offset=49500&length=2000'
+```
+
+也支持全部既有兼容形态：`GET /api/read`、`GET /api/v1/read`、
+`GET /v1/archives/demo-handover-v1/read`、`POST /read` JSON 体。
+
+交接读取的响应头沿用普通读取契约，并把条带定位加上源档限定：
+
+| 响应头 | 交接档示例 / 说明 |
+|---|---|
+| `X-Archive-Kind` | `cold-handover-v1`（普通冷档为清单 `layout`，即 `stripe-2d1p-v1`） |
+| `X-Original-Length` | 交接总长（各段 `length` 之和） |
+| `X-Stripes-Read` | 源档限定、去重有序，如 `demo#0,demo-recover#1,demo-failed#0` |
+| `X-Direct-Slices` | 如 `demo:stripe=0:data0;demo-failed:stripe=0:data0` |
+| `X-Recovered-Slices` | 如 `demo-recover:stripe=1:data0` |
+| `X-Recovery-Events` | 如 `demo-recover:stripe=1:data0:recovered:checksum_or_length_failed`；无恢复为 `-` |
+| `X-Sources-Read` | 本次请求命中的源档号（按出现顺序去重），如 `demo,demo-recover,demo-failed` |
+| `X-Handover-Segments` | 本次命中的交接段序号，如 `0,1,2,3` |
+
+**3) 交接读取的失败语义（all-or-nothing，报新档内首个取不到的偏移）**：
+组装严格按交接坐标顺序展开为源条带窗口，复用与普通读取完全相同的流式
+校验/XOR 恢复/spool 管线（固定块、工作内存 O(block)，不随返回长度增长）。
+每个被命中的源档在其首个窗口执行前，用发布时记录的**源清单文件 SHA-256
+快照**与当前磁盘清单比对：
+
+- 源清单文件缺失 → `409 unrecoverable_slice`，`reason=source_manifest_missing`；
+- 源清单被改动/替换/无法解析/档号不符 → `reason=source_manifest_mismatch`，
+  `extra` 带 `expected_manifest_sha256`/`actual_manifest_sha256`；
+- 命中片按原规则无法恢复（辅助片缺失/长度错/校验不过等）→ 沿用原
+  `reason`（如 `helper_checksum_failed`）。
+
+以上任一情况，错误 JSON 顶层 `offset` 都是**新档坐标中第一个取不到的字节
+偏移**（故障窗口在交接拼接中的映射起点），响应为小型 JSON、不发任何部分
+数据，spool 立即删除。未命中的源条带/源档不会被打开；例如只请求交接档中
+指向 `demo-failed` 健康 stripe=0 的段，即使其 stripe=2 双片同损也照常
+返回。
+
+交接档元数据：`GET /v1/handovers`（全部交接档完整文档）、
+`GET /v1/handovers/{archive_id}`（含每段 `segment_bounds`）；
+`GET /v1/archives`、`GET /v1/archives/{id}`、
+`GET /v1/archives/{id}/manifest`、`GET /health` 均合并两类档号
+（`/health` 另给 `cold_archives` 与 `handovers` 两个列表）。
 
 ### 元数据接口
 
@@ -149,15 +282,19 @@ curl -sS -i \
 
 ```
 data/
-  manifests/<archive_id>.json          # 清单（可信元数据）
+  manifests/<archive_id>.json          # 普通冷档清单（可信元数据）
   archives/<archive_id>/
       stripe-00000-data0.bin           # 固定 slice_length 字节
       stripe-00000-data1.bin
       stripe-00000-parity.bin          # data0 XOR data1
       stripe-00001-*.bin
       ...
+  compilations/<handover_id>.json      # 发布的交接档：有序源段引用 + 源清单指纹（不含录像）
   source/<archive_id>.bin              # 原始母带（仅用于示例比对/重建，服务不读取）
 ```
+
+`compilations/` 里的文档形态见第 3 节；它是数据树中服务唯一会写入的目录，
+Docker Compose 对其做独立读写挂载。普通冷档的读取路径与格式完全不变。
 
 清单示例（字段）：
 
@@ -232,58 +369,105 @@ data/
 
 ```
 app/
-  config.py      # 环境变量/路径/块大小
+  config.py      # 环境变量/路径/块大小/交接档目录
   codec.py       # 条带几何、请求规划、XOR、范围校验
   manifest.py    # 清单模型、JSON 读写、Registry
-  reader.py      # 流式校验 + XOR 恢复 + spool 组装（核心）
+  reader.py      # 流式校验 + XOR 恢复 + spool 组装（核心，含可复用有序步骤管线）
+  handover.py    # 交接档模型/Store、发布原子校验、跨源跨段组装与源清单指纹门
   seed.py        # 确定性录像生成、编码、故障注入、演示数据集
-  main.py        # FastAPI 路由、错误模型、响应头
+  main.py        # FastAPI 路由、发布 API、错误模型、响应头
 tools/
-  make_archive.py    # demo/create/import 建档 CLI
-  corrupt_slice.py   # 在线故障注入 CLI
-  check_memory.py    # 64 MiB 有界内存验证脚本
+  make_archive.py           # demo/create/import 建档 CLI
+  corrupt_slice.py          # 在线故障注入 CLI
+  check_memory.py           # 64 MiB 普通档有界内存验证脚本
+  check_handover_memory.py  # 64 MiB 跨源交接档有界内存验证脚本
 examples/
-  api_examples.sh    # 直读/恢复/失败/越界 示例 + 字节级断言（bash 与 dash 均可）
-tests/               # 39 个 pytest：codec 规划、恢复语义、HTTP 契约
-data/                # 预生成演示数据集（随仓库提供）
+  api_examples.sh    # 直读/恢复/失败/越界/交接发布与跨段取档 示例 + 字节级断言（bash 与 dash 均可）
+tests/               # 73 个 pytest：codec 规划、恢复语义、HTTP 契约、交接发布/重启/漂移/坐标映射
+data/                # 预生成演示数据集（随仓库提供）；data/compilations/ 存放发布的交接文档
 Dockerfile  docker-compose.yml  requirements.txt  requirements-dev.txt  Makefile
 ```
 
 ## 7. 已验证内容（本次完工前实跑）
 
-- `pytest tests/ -q`：**40 passed**。覆盖规划分块/尾补零边界、直读多区间字节一致、
-  数据片损坏/删除/截断后的 XOR 恢复、辅助片同损时报首个偏移（`offset=20480` 等
-  几何断言）、仅读涉及条带（非涉及条带不可恢复也不影响）、损坏 parity 不挡直读、
-  全部 HTTP 路由/状态码/错误体/响应头/参数别名/spool 清理。
-- 对运行中的 uvicorn（`app.main:app`，与容器同一入口）执行
-  `bash examples/api_examples.sh`：**18 项断言全部 PASS**，包括：
-  - 直读 50,000 字节与 `data/source/demo.bin` 逐字节一致，`X-Payload-SHA256` 一致；
-  - 末条带尾部 1,000 字节与母带尾部一致（不含补零）；
-  - `demo-recover` 损坏的 `stripe=1 data0` 经恢复返回 131,072 正确字节，响应头带
-    `stripe=1:data0:recovered:checksum_or_length_failed`；
-  - `demo-failed` 请求返回 **409**，JSON `offset=655360 / stripe=2 /
-    slice_role=data1 / reason=helper_checksum_failed`，错误体仅 738 字节；
-  - 越界 400、未知档号 404、参数错误 422。
-  - 同一脚本用 `sh`（dash）再跑一遍同样 18/18 通过。
-- 内存验证：`tools/check_memory.py --size-mib 64`（1 MiB 片、32 条带、含一次
-  恢复）组装 64 MiB，载荷 SHA-256 与源一致，组装阶段进程 RSS 18.0 → 18.6 MiB；
-  另起服务对其发 64 MiB HTTP 全量请求并采样 `/proc/<pid>/status`，服务 RSS
-  46.2 → 47.3 MiB（基线约 46 MiB），返回体哈希与母带三方一致。
-- `docker-compose.yml` 通过 YAML 解析与结构断言；`examples/api_examples.sh` 通过
-  `bash -n` 与 `sh -n`。
+- `pytest tests/ -q`：**73 passed**（原 40 个全部保持通过；新增
+  `tests/test_handover.py` 33 个）。新增覆盖：
+  - 发布成功后整档/子区间/跨段边界/重复段/`POST /read` 与路径路由的字节
+    一致性，响应头（`X-Archive-Kind`、源限定的 `X-Stripes-Read`、
+    `X-Recovered-Slices`、`X-Sources-Read`、`X-Handover-Segments`、
+    `X-Payload-SHA256`）；
+  - 别名路由与字段别名（`/api/v1/publish`、`/v1/handovers`、`/handovers`、
+    `new_archive_id`、`items/clips/ranges`、`source_archive_id/source`、
+    `start/size` 等）；
+  - 原子拒绝：档号被交接档/普通冷档占用（409）、源不存在或引用交接档
+    （404）、段越界（400）、非法载荷（422）、后段失败整份不写文档、
+    重复发布不覆盖；
+  - 重启持久：用同目录新建 `create_app(Settings(...))` 模拟重启，新 Store
+    加载文档并正确跨段读取，`/health`、`/v1/archives`、
+    `/v1/archives/{id}/manifest`、`/v1/handovers` 均可见；
+  - 漂移语义：改写源清单 `created_at`（指纹变化）→ 整读报
+    `source_manifest_mismatch` 且 `offset=0`，只读未漂移源段仍 200；
+    删除源清单 → `source_manifest_missing` 且偏移映射到该段在新档内起点；
+    坏片不可恢复 → 409 `offset=3000`（前缀 1000 + 源内首坏偏移 2000 的
+    交接坐标映射），`stripe=2/data1/helper_checksum_failed/source_id=broken`；
+  - 只命中健康条带不受同档他条带损伤影响；交接读越界 400；spool 清理。
+- 对运行中的 uvicorn（`app.main:app`，与容器同一入口，默认 `./data`）执行
+  `bash examples/api_examples.sh`：首次运行 **34 项断言全部 PASS**（原 18
+  项场景保持全过，新增场景 5–7 共 16 项），包括：
+  - `POST /publish` 发布 `demo-handover-v1`（4 段、总长 235168）返回 200；
+  - 重复发布 409 `archive_id_taken`；越界发布 400 且
+    `data/compilations/demo-handover-oob.json` 不存在；缺失源 404；
+  - `GET /read?archive_id=demo-handover-v1&offset=0&length=235168` 返回
+    235168 字节，与四段 `data/source/*.bin` 按序拼接（含重复段）
+    `cmp` 逐字节一致，`X-Payload-SHA256=34299ba6…d063e60` 一致，响应头带
+    `demo-recover:stripe=1:data0:recovered:checksum_or_length_failed`；
+  - 跨段边界 `offset=49500&length=2000` 与期望切片逐字节一致，
+    `X-Handover-Segments: 0,1`。
+  - 同一脚本再次运行（走“档号已存在→复用”分支）与用 `dash` 运行，均
+    **0 失败**（重复运行计数 32 项 PASS）；`bash -n` 与 `dash -n` 通过。
+- **重启持久的 HTTP 实测**：杀掉 uvicorn 后以同一命令重新启动，
+  `/health` 的 `handovers` 立即含 `demo-handover-v1`；重启后整档读取仍与
+  拼接期望逐字节一致、SHA 不变，跨边界子区间一致，`GET /v1/handovers`
+  返回三份源清单快照；同进程下普通 `demo` 直读 50000 字节与母带一致。
+- 内存验证（复用同一组装管线）：
+  - `tools/check_handover_memory.py --size-mib 32`：构建两个 32 MiB 源档
+    （1 MiB 片，`src-b` stripe=3 data0 植坏），发布 64 MiB 交接档
+    （32 + 1 恢复段 + 31，含重复式段），组装 64 MiB 含一次跨源 XOR
+    恢复，载荷 SHA 与拼接期望一致；组装阶段进程 RSS 20.8 → 20.8 MiB
+    （Δ +0.0），证明工作内存不随返回长度增长（结果 PASS）。
+  - `tools/check_memory.py --size-mib 64` 回归：普通档 64 MiB 含一次恢复，
+    哈希一致，组装 RSS 18.1 → 18.7 MiB（结果 PASS）。
+- `docker-compose.yml` 通过 PyYAML 解析与结构断言：两个服务齐全，API 服务
+  同时挂 `./data:/data:ro` 与 `./data/compilations:/data/compilations`，
+  `HANDOVER_DIR=/data/compilations`；`/openapi.json` 含全部发布路由与
+  `PublishRequestBody` schema；所有 `app/`、`tools/`、`tests/` 模块
+  `compileall` 通过。
 
 ## 8. 已知限制 / 未完成项
 
-- **本构建沙箱没有 Docker 守护进程，也没有 sudo/root**（无 `/var/run/docker.sock`，
-  未安装 docker CLI），因此 `docker compose up` 未能在本机实跑；Dockerfile 与
-  Compose 文件按标准写法编写并做了静态校验，应用已用同一 `app.main:app` 以
-  uvicorn 完整验证。在装有 Docker Compose 的机器上执行第 1 节命令即可启动；
-  若构建期拉 `python:3.11-slim`/pip 依赖受网络限制，需配置镜像源。
-- 服务面向本机/可信网络的剪辑软件，未加鉴权与速率限制；生产部署建议前置网关/
-  mTLS 或只绑定内网地址。
-- 每个请求会在 `SPOOL_DIR` 写一份恰好等于请求长度的临时文件（磁盘而非内存），
-  响应后删除；超大并发或超大区间需要保证该目录有足够磁盘空间。崩溃残留的
-  `read-*.bin` 会在下次启动时清理。
+- **本构建沙箱没有 Docker 守护进程，也没有 sudo/root，且未安装 docker CLI**
+  （无 `/var/run/docker.sock`），因此 `docker compose up --build` 与镜像构建
+  未能在本机实跑；`Dockerfile` 与 `docker-compose.yml`（含交接档可写嵌套挂载）
+  按标准写法编写并通过 PyYAML 解析/结构断言，应用已用同一 `app.main:app` 以
+  uvicorn 完整验证（含重启持久）。在装有 Docker Compose 的机器上执行第 1 节
+  命令即可启动；若构建期拉 `python:3.11-slim`/pip 依赖受网络限制，需配置镜像源。
+  Compose 中容器以 uid 10001 的 `appuser` 运行，仓库内 `data/compilations/`
+  已随附并设为可写、发布文档为 0644；若在全新检出且该目录由 Docker 自动创建
+  （root 所有 755），需先在宿主机 `chmod 777 data/compilations`（或把 Compose
+  改为命名卷并调整属主）。
+- 交接档是**引用清单而非录像副本**：它记录发布时刻的源清单文件 SHA-256 快照。
+  此后任一被命中源档的清单文件发生任何字节变化（含 `created_at` 重写、哈希
+  修改、文件替换/删除），交接读取都会按要求报 `source_manifest_mismatch/
+  missing` 与新档内首个偏移，而不是静默改用新清单；源片损坏仍走原有
+  2+1 XOR 恢复规则。若源档被重新生成且内容等价，重新发布一个新档号即可。
+  交接档不支持嵌套引用（源必须是普通条带冷档），也没有更新/删除发布档的
+  API（档号一经发布即占用；需要改版请发新档号）。
+- 服务面向本机/可信网络的剪辑软件，未加鉴权与速率限制；发布接口会在数据目录
+  写 JSON，生产部署建议前置网关/mTLS 或只绑定内网地址。
+- 每个读取请求（含交接跨段读取）会在 `SPOOL_DIR` 写一份恰好等于请求长度的
+  临时 spool 文件（磁盘而非内存，所有段窗口顺序写入同一 spool），响应后删除；
+  超大并发或超大区间需要保证该目录有足够磁盘空间。崩溃残留的 `read-*.bin`
+  会在下次启动时清理。
 - 校验/恢复的最小单位是整片（定长 S）；片内字节损坏只要哈希不符即触发整片
   XOR 重建（流式、块有界）。当前布局是 2+1 XOR，只能容忍每条带任意一片缺失/损坏
   的恢复；同条带两片辅助同时不可信时按规范报第一个不可恢复偏移。

@@ -24,13 +24,21 @@ recovered.  The API never returns a partial recording.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any, Sequence
 
 from .codec import RECOVERY_HELPERS, SliceWindow, xor_bytes
-from .manifest import Manifest, SliceInfo
+from .manifest import (
+    Manifest,
+    ManifestError,
+    SliceInfo,
+    manifest_path_for,
+    parse_manifest,
+)
 
 DIRECT_OK = "ok"
 DIRECT_MISSING = "missing"
@@ -70,6 +78,9 @@ class RecoveryEvent:
     role: str
     mode: str  # "direct" | "recovered"
     cause: str = ""  # for recovered slices: why the direct path failed
+    #: For handover reads, the id of the source cold archive this event
+    #: belongs to.  ``None`` for ordinary single-archive reads.
+    source_id: str | None = None
 
 
 @dataclass
@@ -80,14 +91,70 @@ class AssemblyResult:
     payload_sha256: str
     stripes_read: tuple[int, ...]
     events: list[RecoveryEvent] = field(default_factory=list)
+    #: Catalogue kind of the served archive (``stripe-2d1p-v1`` or the
+    #: handover publication kind).
+    kind: str = "stripe-2d1p-v1"
+    #: Source-qualified stripe refs for handover reads, e.g.
+    #: ``("demo#1", "demo-recover#1")``; empty for ordinary reads.
+    stripe_refs: tuple[str, ...] = ()
+    #: Distinct source cold archives touched by a handover read, in order.
+    source_refs: tuple[str, ...] = ()
+    #: Handover segment indexes hit by the request, in order.
+    segment_indexes: tuple[int, ...] = ()
 
     @property
     def direct_refs(self) -> list[str]:
-        return [f"stripe={e.stripe}:{e.role}" for e in self.events if e.mode == "direct"]
+        return [_qualified_ref(e) for e in self.events if e.mode == "direct"]
 
     @property
     def recovered_refs(self) -> list[str]:
-        return [f"stripe={e.stripe}:{e.role}" for e in self.events if e.mode == "recovered"]
+        return [_qualified_ref(e) for e in self.events if e.mode == "recovered"]
+
+
+def _qualified_ref(e: RecoveryEvent) -> str:
+    base = f"stripe={e.stripe}:{e.role}"
+    return f"{e.source_id}:{base}" if e.source_id else base
+
+
+@dataclass(frozen=True)
+class WindowTask:
+    """One slice window to verify/stream, backed by its own manifest.
+
+    ``manifest`` is the source archive's manifest (a handover read may mix
+    several source manifests).  When ``manifest`` is ``None`` a
+    ``manifest_loader`` is invoked at execution time, after the ordered
+    :class:`ManifestGate` for that source has proved the on-disk manifest is
+    still the published one.  ``report_offset`` overrides the failure
+    coordinate with the outer (handover) byte offset; when ``None`` the
+    window's own logical start is used (ordinary reads).
+    """
+
+    window: SliceWindow
+    archive_id: str
+    manifest: Manifest | None = None
+    manifest_loader: Any = None
+    report_offset: int | None = None
+    source_id: str | None = None
+
+
+@dataclass(frozen=True)
+class ManifestGate:
+    """Ordered pre-flight check that a source manifest still matches the
+    snapshot recorded when a handover was published.
+
+    The gate emits no bytes; when the on-disk source manifest is missing or
+    its fingerprint differs it raises :class:`UnrecoverableSlice` at
+    ``report_offset`` (the first handover byte covered by that source hit).
+    """
+
+    archive_id: str
+    source_id: str
+    report_offset: int
+    data_dir: Path
+    expected_manifest_sha256: str
+
+
+AssemblyStep = WindowTask | ManifestGate
 
 
 def create_spool_path(spool_dir: Path, archive_id: str) -> Path:
@@ -283,6 +350,204 @@ def _recover(
     return _RecoveryOutcome(True)
 
 
+def _run_manifest_gate(gate: ManifestGate) -> Manifest:
+    """Verify a hit source manifest still matches the publish snapshot.
+
+    Raises :class:`UnrecoverableSlice` at the gate's outer coordinate when
+    the manifest is missing, unreadable, unparseable or fingerprint-drifted.
+    """
+    path = manifest_path_for(gate.data_dir, gate.source_id)
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise UnrecoverableSlice(
+            archive_id=gate.archive_id,
+            offset=gate.report_offset,
+            stripe=-1,
+            role="source_manifest",
+            reason="source_manifest_missing",
+            message=(
+                f"handover {gate.archive_id!r}: source archive "
+                f"{gate.source_id!r} manifest is unavailable at handover "
+                f"offset {gate.report_offset} ({exc})"
+            ),
+            extra={"source_id": gate.source_id, "manifest_path": str(path)},
+        ) from exc
+
+    actual_sha = hashlib.sha256(raw).hexdigest()
+    if actual_sha != gate.expected_manifest_sha256:
+        raise UnrecoverableSlice(
+            archive_id=gate.archive_id,
+            offset=gate.report_offset,
+            stripe=-1,
+            role="source_manifest",
+            reason="source_manifest_mismatch",
+            message=(
+                f"handover {gate.archive_id!r}: source manifest "
+                f"{gate.source_id!r} differs from the snapshot recorded at "
+                f"publication (first unavailable handover offset "
+                f"{gate.report_offset})"
+            ),
+            extra={
+                "source_id": gate.source_id,
+                "manifest_path": str(path),
+                "expected_manifest_sha256": gate.expected_manifest_sha256,
+                "actual_manifest_sha256": actual_sha,
+            },
+        )
+
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+        manifest = parse_manifest(doc, path=path)
+    except (UnicodeDecodeError, json.JSONDecodeError, ManifestError) as exc:
+        raise UnrecoverableSlice(
+            archive_id=gate.archive_id,
+            offset=gate.report_offset,
+            stripe=-1,
+            role="source_manifest",
+            reason="source_manifest_mismatch",
+            message=(
+                f"handover {gate.archive_id!r}: source manifest "
+                f"{gate.source_id!r} no longer parses as a cold archive "
+                f"({exc})"
+            ),
+            extra={"source_id": gate.source_id, "manifest_path": str(path)},
+        ) from exc
+
+    if manifest.archive_id != gate.source_id:
+        raise UnrecoverableSlice(
+            archive_id=gate.archive_id,
+            offset=gate.report_offset,
+            stripe=-1,
+            role="source_manifest",
+            reason="source_manifest_mismatch",
+            message=(
+                f"handover {gate.archive_id!r}: manifest at {path} declares "
+                f"archive_id {manifest.archive_id!r} != {gate.source_id!r}"
+            ),
+            extra={"source_id": gate.source_id, "manifest_path": str(path)},
+        )
+    return manifest
+
+
+def run_assembly_steps(
+    *,
+    data_dir: Path,
+    served_archive_id: str,
+    request_offset: int,
+    expected_length: int,
+    spool_path: Path,
+    block_size: int,
+    steps: Sequence[AssemblyStep],
+) -> tuple[list[RecoveryEvent], str, int]:
+    """Run ordered gates/windows, streaming verified bytes into the spool.
+
+    This is the shared bounded-memory core for ordinary reads and handover
+    (cross-source) reads.  Returns ``(events, payload_sha256, spool_size)``.
+    Every failure raises :class:`UnrecoverableSlice` with the first outer
+    byte that could not be served; the caller deletes the spool.
+    """
+    spool_path = Path(spool_path)
+    spool_path.parent.mkdir(parents=True, exist_ok=True)
+
+    events: list[RecoveryEvent] = []
+    with open(spool_path, "wb+") as out:
+        for step in steps:
+            if isinstance(step, ManifestGate):
+                _run_manifest_gate(step)
+                continue
+
+            task = step
+            window = task.window
+            manifest = task.manifest
+            if manifest is None:
+                if task.manifest_loader is None:
+                    raise RuntimeError("WindowTask requires manifest or manifest_loader")
+                manifest = task.manifest_loader()
+            info = manifest.slice(window.stripe, window.role)
+            slice_path = manifest.slice_path(data_dir, info)
+            write_pos = out.tell()
+
+            status = _direct_try(slice_path, info, window, out, block_size)
+            if status == DIRECT_OK:
+                events.append(
+                    RecoveryEvent(
+                        stripe=window.stripe,
+                        role=window.role,
+                        mode="direct",
+                        source_id=task.source_id,
+                    )
+                )
+                continue
+
+            # The direct attempt failed: roll back any speculative bytes and
+            # lay the recovered window down at the same spool position.
+            out.flush()
+            out.seek(write_pos)
+
+            outcome = _recover(
+                manifest=manifest,
+                data_dir=data_dir,
+                window=window,
+                out=out,
+                block_size=block_size,
+            )
+            if not outcome.ok:
+                first_offset = (
+                    task.report_offset
+                    if task.report_offset is not None
+                    else window.first_unrecoverable_offset
+                )
+                extra: dict[str, object] = {
+                    "direct_failure": status,
+                    "slice_file": str(slice_path),
+                    **outcome.extra,
+                }
+                if task.source_id is not None:
+                    extra["source_id"] = task.source_id
+                raise UnrecoverableSlice(
+                    archive_id=task.archive_id,
+                    offset=first_offset,
+                    stripe=window.stripe,
+                    role=window.role,
+                    reason=outcome.reason,
+                    message=(
+                        f"archive {task.archive_id!r}: cannot recover "
+                        f"stripe {window.stripe} slice {window.role} at "
+                        f"offset {first_offset} ({outcome.reason})"
+                    ),
+                    extra=extra,
+                )
+
+            events.append(
+                RecoveryEvent(
+                    stripe=window.stripe,
+                    role=window.role,
+                    mode="recovered",
+                    cause=status,
+                    source_id=task.source_id,
+                )
+            )
+
+        out.flush()
+        spool_size = out.tell()
+
+    if spool_size != expected_length:
+        # Internal invariant failure; treat as unrecoverable rather than ever
+        # serving a short payload.
+        raise UnrecoverableSlice(
+            archive_id=served_archive_id,
+            offset=request_offset + spool_size,
+            stripe=-1,
+            role="payload",
+            reason="spool_size_mismatch",
+            message=f"assembled {spool_size} bytes, expected {expected_length}",
+        )
+
+    payload_sha256 = _hash_file(spool_path, block_size)
+    return events, payload_sha256, spool_size
+
+
 def assemble_read(
     *,
     data_dir: Path,
@@ -302,84 +567,29 @@ def assemble_read(
 
     plan = plan_read(offset, length, manifest.original_length, manifest.slice_length)
 
-    spool_path = Path(spool_path)
-    spool_path.parent.mkdir(parents=True, exist_ok=True)
-
-    events: list[RecoveryEvent] = []
-    with open(spool_path, "wb+") as out:
-        for window in plan.windows:
-            info = manifest.slice(window.stripe, window.role)
-            slice_path = manifest.slice_path(data_dir, info)
-            write_pos = out.tell()
-
-            status = _direct_try(slice_path, info, window, out, block_size)
-            if status == DIRECT_OK:
-                events.append(RecoveryEvent(stripe=window.stripe, role=window.role, mode="direct"))
-                continue
-
-            # The direct attempt failed: roll back any speculative bytes and
-            # lay the recovered window down at the same spool position.
-            out.flush()
-            out.seek(write_pos)
-
-            outcome = _recover(
-                manifest=manifest,
-                data_dir=data_dir,
-                window=window,
-                out=out,
-                block_size=block_size,
-            )
-            if not outcome.ok:
-                reason_detail = outcome.reason
-                raise UnrecoverableSlice(
-                    archive_id=manifest.archive_id,
-                    offset=window.first_unrecoverable_offset,
-                    stripe=window.stripe,
-                    role=window.role,
-                    reason=outcome.reason,
-                    message=(
-                        f"archive {manifest.archive_id!r}: cannot recover "
-                        f"stripe {window.stripe} slice {window.role} at logical "
-                        f"offset {window.first_unrecoverable_offset} "
-                        f"({outcome.reason})"
-                    ),
-                    extra={
-                        "direct_failure": status,
-                        "slice_file": str(slice_path),
-                        **outcome.extra,
-                    },
-                )
-
-            events.append(
-                RecoveryEvent(
-                    stripe=window.stripe,
-                    role=window.role,
-                    mode="recovered",
-                    cause=status,
-                )
-            )
-
-        out.flush()
-        spool_size = out.tell()
-
-    if spool_size != length:
-        # Internal invariant failure; treat as unrecoverable rather than ever
-        # serving a short payload.
-        raise UnrecoverableSlice(
+    tasks = [
+        WindowTask(
+            manifest=manifest,
+            window=window,
             archive_id=manifest.archive_id,
-            offset=offset + spool_size,
-            stripe=-1,
-            role="payload",
-            reason="spool_size_mismatch",
-            message=f"assembled {spool_size} bytes, expected {length}",
         )
-
-    payload_sha256 = _hash_file(spool_path, block_size)
-    return AssemblyResult(
+        for window in plan.windows
+    ]
+    events, payload_sha256, _spool_size = run_assembly_steps(
+        data_dir=data_dir,
+        served_archive_id=manifest.archive_id,
+        request_offset=offset,
+        expected_length=length,
         spool_path=spool_path,
+        block_size=block_size,
+        steps=tasks,
+    )
+    return AssemblyResult(
+        spool_path=Path(spool_path),
         offset=offset,
         length=length,
         payload_sha256=payload_sha256,
         stripes_read=plan.stripes,
         events=events,
+        kind=manifest.layout,
     )

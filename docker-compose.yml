@@ -2,7 +2,7 @@
 #
 #   docker compose up --build -d          # start the API on http://localhost:8000
 #   docker compose ps                      # check health
-#   bash examples/api_examples.sh          # run the three scenario examples on host
+#   bash examples/api_examples.sh          # run read/recovery + handover examples on host
 #
 # Optional: run the example script inside a curl container on the compose network:
 #   docker compose --profile examples run --rm examples
@@ -21,13 +21,22 @@ services:
       ARCHIVE_DATA_DIR: /data
       # Per-request spool files (container-local, deleted after each response).
       SPOOL_DIR: /tmp/spool
+      # Published handover documents (small JSON references) live in a
+      # dedicated writable nested mount; the cold archive tree itself is ro.
+      HANDOVER_DIR: /data/compilations
       HOST: 0.0.0.0
       PORT: "8000"
       ARCHIVE_BLOCK_SIZE: "131072"
     volumes:
-      # Archives are fixed/immutable: mount read-only. The service never writes
-      # under /data; all scratch output goes to SPOOL_DIR.
+      # Cold archives are fixed/immutable: mount read-only. The service never
+      # writes slice/manifest data under /data; all scratch output goes to
+      # SPOOL_DIR.
       - ./data:/data:ro
+      # Handover publications only store ordered segment references (never
+      # recording bytes), so this single subdirectory is mounted read-write
+      # and survives `docker compose restart/down/up` via the host directory.
+      # The host directory data/compilations is shipped with the repository.
+      - ./data/compilations:/data/compilations
     healthcheck:
       test:
         - CMD

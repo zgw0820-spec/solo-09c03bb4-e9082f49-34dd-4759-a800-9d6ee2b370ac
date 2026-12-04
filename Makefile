@@ -1,4 +1,4 @@
-.PHONY: help install venv seed test run examples memory-check compose-up compose-down compose-build compose-config clean
+.PHONY: help install venv seed test run examples memory-check handover-memory compose-up compose-down compose-build compose-config clean
 
 PYTHON ?= python3
 VENV ?= .venv
@@ -17,17 +17,20 @@ install: venv ## Install runtime + test dependencies into .venv
 seed: ## Generate the demo dataset into ./data (demo / demo-recover / demo-failed)
 	$(PY) tools/make_archive.py demo
 
-test: ## Run the pytest suite (40 tests: codec, recovery, HTTP API)
+test: ## Run the pytest suite (codec, recovery, HTTP API, handover publishing)
 	$(PY) -m pytest tests/ -q
 
 run: ## Run the API locally on http://127.0.0.1:8000
 	$(PY) -m uvicorn app.main:app --host 0.0.0.0 --port 8000
 
-examples: ## Run the direct / recovery / failure examples with byte verification
+examples: ## Run the direct / recovery / failure / handover examples with byte verification
 	bash examples/api_examples.sh
 
 memory-check: ## Build a 64 MiB archive and prove bounded assembly memory
 	$(PY) tools/check_memory.py --size-mib 64
+
+handover-memory: ## Build a 64 MiB cross-source handover and prove bounded assembly memory
+	$(PY) tools/check_handover_memory.py --size-mib 32
 
 compose-config: ## Validate docker-compose.yml syntax
 	docker compose config

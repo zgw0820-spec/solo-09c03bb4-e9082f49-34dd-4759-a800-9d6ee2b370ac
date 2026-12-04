@@ -28,6 +28,19 @@ class Settings:
     port: int = 8000
     #: When true, missing data directories are seeded with the demo dataset.
     auto_seed: bool = False
+    #: Directory holding published handover (compilation) documents.  Each
+    #: document is a small JSON reference list; no recording bytes are copied.
+    #: Defaults to ``<data_dir>/compilations`` and can be overridden with
+    #: ``HANDOVER_DIR`` (used by Docker Compose for a writable nested mount).
+    handover_dir: Path | None = None
+
+    @property
+    def resolved_handover_dir(self) -> Path:
+        return (
+            Path(self.handover_dir)
+            if self.handover_dir is not None
+            else self.data_dir / "compilations"
+        )
 
     @staticmethod
     def from_env() -> "Settings":
@@ -36,6 +49,8 @@ class Settings:
         spool_dir = Path(
             os.environ.get("SPOOL_DIR", str(data_dir / ".spool"))
         )
+        handover_dir_env = os.environ.get("HANDOVER_DIR")
+        handover_dir = Path(handover_dir_env) if handover_dir_env else None
         block_size = int(os.environ.get("ARCHIVE_BLOCK_SIZE", str(DEFAULT_BLOCK_SIZE)))
         return Settings(
             data_dir=data_dir,
@@ -44,4 +59,5 @@ class Settings:
             host=os.environ.get("HOST", "0.0.0.0"),
             port=int(os.environ.get("PORT", "8000")),
             auto_seed=os.environ.get("ARCHIVE_AUTOSEED", "").lower() in {"1", "true", "yes", "on"},
+            handover_dir=handover_dir,
         )

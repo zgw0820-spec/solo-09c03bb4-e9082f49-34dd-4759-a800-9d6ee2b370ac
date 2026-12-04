@@ -28,6 +28,15 @@ from starlette.background import BackgroundTask
 from . import __version__
 from .config import Settings
 from .codec import RangeError, validate_range
+from .handover import (
+    HANDOVER_KIND,
+    Handover,
+    HandoverPublishError,
+    HandoverStore,
+    assemble_handover_read,
+    normalize_segments,
+    publish_handover,
+)
 from .manifest import ManifestError, Registry
 from .reader import (
     AssemblyResult,
@@ -47,16 +56,20 @@ class ApiError(Exception):
         super().__init__(message)
 
 
-def _error_body(err: ApiError) -> dict[str, Any]:
+def _build_error_body(code: str, message: str, extra: dict[str, Any]) -> dict[str, Any]:
     body: dict[str, Any] = {
         "ok": False,
-        "error": err.code,
-        "code": err.code,
-        "message": err.message,
-        "detail": err.message,
+        "error": code,
+        "code": code,
+        "message": message,
+        "detail": message,
     }
-    body.update(err.extra)
+    body.update(extra)
     return body
+
+
+def _error_body(err: ApiError) -> dict[str, Any]:
+    return _build_error_body(err.code, err.message, err.extra)
 
 
 class ReadRequestBody(BaseModel):
@@ -71,6 +84,53 @@ class ReadRequestBody(BaseModel):
     start_byte: int | None = Field(default=None, ge=0)
     len: int | None = Field(default=None, gt=0)
     size: int | None = Field(default=None, gt=0)
+
+
+class PublishSegmentIn(BaseModel):
+    """One ordered handover segment: a byte range of one source cold archive."""
+
+    model_config = {"extra": "ignore"}
+
+    # Source archive id and its aliases.
+    source_id: str | None = Field(default=None, description="源冷档档号")
+    source_archive_id: str | None = None
+    archive_id: str | None = None
+    source: str | None = None
+    # Range within the source archive.
+    offset: int | None = Field(default=None, ge=0, description="源档内起始偏移")
+    start: int | None = Field(default=None, ge=0)
+    start_byte: int | None = Field(default=None, ge=0)
+    length: int | None = Field(default=None, gt=0, description="段长度（字节）")
+    len: int | None = Field(default=None, gt=0)
+    size: int | None = Field(default=None, gt=0)
+
+
+class PublishRequestBody(BaseModel):
+    """Publication payload: new handover id + ordered segments.
+
+    Canonical shape::
+
+        {"archive_id": "handover-01",
+         "segments": [{"source_id": "demo", "offset": 100000, "length": 50000}]}
+
+    Common aliases (``id``/``new_archive_id`` and ``items``/``clips``/
+    ``parts``/``ranges``) are accepted for editor-side convenience.
+    """
+
+    model_config = {"extra": "ignore"}
+
+    archive_id: str | None = Field(default=None, description="新交接档档号（不可与既有档号重复）")
+    new_archive_id: str | None = None
+    new_id: str | None = None
+    handover_id: str | None = None
+    id: str | None = None
+    archive: str | None = None
+    name: str | None = None
+    segments: list[PublishSegmentIn] | None = Field(default=None, description="按交接顺序排列的源段")
+    items: list[PublishSegmentIn] | None = None
+    clips: list[PublishSegmentIn] | None = None
+    parts: list[PublishSegmentIn] | None = None
+    ranges: list[PublishSegmentIn] | None = None
 
 
 def _resolve_read_params(
@@ -127,6 +187,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             seed_demo_dataset(settings.data_dir)
         app.state.settings = settings
         app.state.registry = Registry(settings.data_dir)
+        # Reload published handovers from disk so a restart keeps serving
+        # every previously published cross-segment handover.
+        app.state.handovers = HandoverStore(settings.resolved_handover_dir)
         yield
 
     app = FastAPI(
@@ -135,15 +198,31 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         description=(
             "Byte-range reader for immutable cold archives encoded as two "
             "fixed-length data slices plus one XOR parity slice per stripe, "
-            "with SHA-256 manifest verification and same-stripe recovery."
+            "with SHA-256 manifest verification and same-stripe recovery. "
+            "Also supports publishing ordered cross-source handover archives "
+            "(POST /publish) that reference ordinary cold archives without "
+            "copying any recording bytes."
         ),
         lifespan=lifespan,
     )
     app.state.settings = settings
+    app.state.registry = Registry(settings.data_dir)
+    # Eager store for the module-level ASGI app / direct route calls; the
+    # lifespan rebuilds it on startup.
+    app.state.handovers = HandoverStore(settings.resolved_handover_dir)
 
     @app.exception_handler(ApiError)
     async def handle_api_error(_request: Request, exc: ApiError) -> JSONResponse:
         return JSONResponse(status_code=exc.status_code, content=_error_body(exc))
+
+    @app.exception_handler(HandoverPublishError)
+    async def handle_handover_publish_error(
+        _request: Request, exc: HandoverPublishError
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=exc.status_code,
+            content=_build_error_body(exc.code, exc.message, exc.extra),
+        )
 
     @app.exception_handler(RequestValidationError)
     async def handle_validation_error(
@@ -162,16 +241,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     # ------------------------------------------------------------------ meta
 
+    def _catalogue_ids() -> list[str]:
+        registry: Registry = app.state.registry
+        handovers: HandoverStore = app.state.handovers
+        return sorted(set(registry.ids()) | set(handovers.ids()))
+
     @app.get("/health", tags=["meta"])
     def health() -> dict[str, Any]:
         registry: Registry = app.state.registry
+        handovers: HandoverStore = app.state.handovers
         return {
             "status": "ok",
             "service": "cold-archive-reader",
             "version": __version__,
             "data_dir": str(settings.data_dir),
             "spool_dir": str(settings.spool_dir),
-            "archives": registry.ids(),
+            "handover_dir": str(settings.resolved_handover_dir),
+            "archives": _catalogue_ids(),
+            "cold_archives": registry.ids(),
+            "handovers": handovers.ids(),
         }
 
     @app.get("/", tags=["meta"])
@@ -183,6 +271,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "read_query": "GET /read?archive_id=<id>&offset=<n>&length=<n>",
                 "read_path": "GET /v1/archives/{archive_id}/read?offset=<n>&length=<n>",
                 "read_post": "POST /read",
+                "publish_handover": "POST /publish (new archive_id + ordered segments)",
+                "handovers": "GET /v1/handovers",
                 "archives": "GET /v1/archives",
                 "manifest": "GET /v1/archives/{archive_id}/manifest",
                 "health": "GET /health",
@@ -192,131 +282,95 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/v1/archives", tags=["archives"])
     def list_archives() -> dict[str, Any]:
         registry: Registry = app.state.registry
-        return {"ok": True, "archives": [m.summary() for m in registry.all()]}
+        handovers: HandoverStore = app.state.handovers
+        archives: list[dict[str, Any]] = [m.summary() for m in registry.all()]
+        archives.extend(h.summary() for h in handovers.all())
+        archives.sort(key=lambda a: a["archive_id"])
+        return {"ok": True, "archives": archives}
+
+    def _resolve_catalogue(archive_id: str) -> tuple[str, Any] | tuple[None, None]:
+        """Resolve an id to ``("archive", Manifest)`` or ``("handover", Handover)``.
+
+        Re-scans both catalogues once when the id is absent so documents
+        dropped into the data directory after process start are still found.
+        """
+        registry: Registry = app.state.registry
+        handovers: HandoverStore = app.state.handovers
+        manifest = registry.get(archive_id)
+        if manifest is not None:
+            return "archive", manifest
+        handover = handovers.get(archive_id)
+        if handover is not None:
+            return "handover", handover
+        registry.reload()
+        handovers.reload()
+        manifest = registry.get(archive_id)
+        if manifest is not None:
+            return "archive", manifest
+        handover = handovers.get(archive_id)
+        if handover is not None:
+            return "handover", handover
+        return None, None
 
     @app.get("/v1/archives/{archive_id}", tags=["archives"])
     def get_archive(archive_id: str) -> dict[str, Any]:
-        registry: Registry = app.state.registry
-        manifest = registry.get(archive_id)
-        if manifest is None:
+        kind, obj = _resolve_catalogue(archive_id)
+        if obj is None:
             raise ApiError(
                 404,
                 "archive_not_found",
                 f"档号 {archive_id!r} 不存在",
                 archive_id=archive_id,
-                available=registry.ids(),
+                available=_catalogue_ids(),
             )
-        return {"ok": True, "archive": manifest.summary()}
+        summary = obj.summary() if kind == "archive" else obj.detail()
+        return {"ok": True, "kind": kind, "archive": summary}
 
     @app.get("/v1/archives/{archive_id}/manifest", tags=["archives"])
     def get_manifest(archive_id: str) -> dict[str, Any]:
-        registry: Registry = app.state.registry
-        manifest = registry.get(archive_id)
-        if manifest is None:
+        kind, obj = _resolve_catalogue(archive_id)
+        if obj is None:
             raise ApiError(
                 404,
                 "archive_not_found",
                 f"档号 {archive_id!r} 不存在",
                 archive_id=archive_id,
-                available=registry.ids(),
+                available=_catalogue_ids(),
             )
-        return manifest.to_dict()
+        if kind == "handover":
+            return obj.to_dict()
+        return obj.to_dict()
+
+    # ------------------------------------------------------------- handovers
+
+    @app.get("/v1/handovers", tags=["handover"])
+    def list_handovers() -> dict[str, Any]:
+        handovers: HandoverStore = app.state.handovers
+        return {"ok": True, "handovers": [h.detail() for h in handovers.all()]}
+
+    @app.get("/v1/handovers/{archive_id}", tags=["handover"])
+    def get_handover(archive_id: str) -> dict[str, Any]:
+        handovers: HandoverStore = app.state.handovers
+        handover = handovers.get(archive_id)
+        if handover is None:
+            handovers.reload()
+            handover = handovers.get(archive_id)
+        if handover is None:
+            raise ApiError(
+                404,
+                "handover_not_found",
+                f"交接档 {archive_id!r} 不存在",
+                archive_id=archive_id,
+                available=handovers.ids(),
+            )
+        return {"ok": True, "handover": handover.detail()}
 
     # ------------------------------------------------------------------ read
 
-    def _serve_read(archive_id: str, offset: int, length: int) -> FileResponse:
-        registry: Registry = app.state.registry
-        manifest = registry.get(archive_id)
-        if manifest is None:
-            # Re-scan once: the data directory may have been populated after
-            # process start (e.g. sidecar seeding).
-            manifest = registry.reload().get(archive_id)
-        if manifest is None:
-            raise ApiError(
-                404,
-                "archive_not_found",
-                f"档号 {archive_id!r} 不存在或清单缺失",
-                archive_id=archive_id,
-                available=registry.ids(),
-            )
-
+    def _map_assembly_errors(archive_id: str, assemble_call: Any) -> AssemblyResult:
+        """Map reader/handover domain failures to the unified HTTP errors."""
         try:
-            validate_range(offset, length, manifest.original_length)
-        except RangeError as exc:
-            raise ApiError(
-                400,
-                "range_out_of_bounds",
-                f"请求范围 [{offset}, {offset + length}) 超出原长 {manifest.original_length}",
-                archive_id=archive_id,
-                offset=offset,
-                length=length,
-                original_length=manifest.original_length,
-                requested_end=exc.requested_end,
-            ) from exc
-
-        spool = create_spool_path(settings.spool_dir, archive_id)
-        try:
-            result: AssemblyResult = assemble_or_raise(
-                settings=settings,
-                registry=registry,
-                archive_id=archive_id,
-                offset=offset,
-                length=length,
-                spool=spool,
-            )
-        except ApiError:
-            unlink_quiet(spool)
-            raise
-
-        recovery_tokens = [
-            f"stripe={e.stripe}:{e.role}:recovered"
-            + (f":{e.cause}" if e.cause else "")
-            for e in result.events
-            if e.mode == "recovered"
-        ]
-        headers = {
-            "X-Archive-Id": manifest.archive_id,
-            "X-Original-Length": str(manifest.original_length),
-            "X-Read-Offset": str(result.offset),
-            "X-Read-Length": str(result.length),
-            "X-Payload-SHA256": result.payload_sha256,
-            "X-Stripes-Read": ",".join(str(s) for s in result.stripes_read),
-            "X-Direct-Slices": ";".join(result.direct_refs) or "-",
-            "X-Recovered-Slices": ";".join(result.recovered_refs) or "-",
-            "X-Recovery-Events": ";".join(recovery_tokens) or "-",
-            "ETag": f'"{result.payload_sha256}"',
-            "Cache-Control": "no-store",
-        }
-        return FileResponse(
-            path=result.spool_path,
-            media_type="application/octet-stream",
-            headers=headers,
-            background=BackgroundTask(unlink_quiet, result.spool_path),
-        )
-
-    def assemble_or_raise(
-        *,
-        settings: Settings,
-        registry: Registry,
-        archive_id: str,
-        offset: int,
-        length: int,
-        spool: Any,
-    ) -> AssemblyResult:
-        # Local import keeps reader errors mapped to the HTTP layer in one place.
-        from .reader import assemble_read
-
-        manifest = registry.get(archive_id)
-        assert manifest is not None
-        try:
-            return assemble_read(
-                data_dir=settings.data_dir,
-                manifest=manifest,
-                offset=offset,
-                length=length,
-                spool_path=spool,
-                block_size=settings.block_size,
-            )
+            return assemble_call()
         except UnrecoverableSlice as exc:
             raise ApiError(
                 409,
@@ -334,10 +388,236 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise ApiError(
                 500, "manifest_error", f"清单错误: {exc}", archive_id=archive_id
             ) from exc
+        except RangeError as exc:
+            # Defensive: the route validates before spool allocation; the
+            # assembler re-validates against its own coordinate length.
+            raise ApiError(
+                400,
+                "range_out_of_bounds",
+                f"请求范围 [{exc.offset}, {exc.requested_end}) 越界",
+                archive_id=archive_id,
+                offset=exc.offset,
+                length=exc.length,
+                original_length=exc.original_length,
+                requested_end=exc.requested_end,
+            ) from exc
         except OSError as exc:
             raise ApiError(
                 500, "storage_error", f"本地档案读取失败: {exc}", archive_id=archive_id
             ) from exc
+
+    def _read_headers(
+        *,
+        served_id: str,
+        original_length: int,
+        result: AssemblyResult,
+        kind: str,
+    ) -> dict[str, str]:
+        if kind == HANDOVER_KIND:
+            direct_refs = result.direct_refs
+            recovered_refs = result.recovered_refs
+            recovery_tokens = [
+                f"{e.source_id}:stripe={e.stripe}:{e.role}:recovered"
+                + (f":{e.cause}" if e.cause else "")
+                for e in result.events
+                if e.mode == "recovered"
+            ]
+            stripes_header = ",".join(result.stripe_refs) or "-"
+        else:
+            direct_refs = result.direct_refs
+            recovered_refs = result.recovered_refs
+            recovery_tokens = [
+                f"stripe={e.stripe}:{e.role}:recovered"
+                + (f":{e.cause}" if e.cause else "")
+                for e in result.events
+                if e.mode == "recovered"
+            ]
+            stripes_header = ",".join(str(s) for s in result.stripes_read) or "-"
+
+        headers = {
+            "X-Archive-Id": served_id,
+            "X-Archive-Kind": kind,
+            "X-Original-Length": str(original_length),
+            "X-Read-Offset": str(result.offset),
+            "X-Read-Length": str(result.length),
+            "X-Payload-SHA256": result.payload_sha256,
+            "X-Stripes-Read": stripes_header,
+            "X-Direct-Slices": ";".join(direct_refs) or "-",
+            "X-Recovered-Slices": ";".join(recovered_refs) or "-",
+            "X-Recovery-Events": ";".join(recovery_tokens) or "-",
+            "ETag": f'"{result.payload_sha256}"',
+            "Cache-Control": "no-store",
+        }
+        if kind == HANDOVER_KIND:
+            headers["X-Sources-Read"] = ",".join(result.source_refs) or "-"
+            headers["X-Handover-Segments"] = (
+                ",".join(str(i) for i in result.segment_indexes) or "-"
+            )
+        return headers
+
+    def _serve_read(archive_id: str, offset: int, length: int) -> FileResponse:
+        kind, obj = _resolve_catalogue(archive_id)
+        if obj is None:
+            raise ApiError(
+                404,
+                "archive_not_found",
+                f"档号 {archive_id!r} 不存在或清单缺失",
+                archive_id=archive_id,
+                available=_catalogue_ids(),
+            )
+
+        spool = create_spool_path(settings.spool_dir, archive_id)
+        try:
+            if kind == "archive":
+                manifest = obj
+                try:
+                    validate_range(offset, length, manifest.original_length)
+                except RangeError as exc:
+                    raise ApiError(
+                        400,
+                        "range_out_of_bounds",
+                        f"请求范围 [{offset}, {offset + length}) 超出原长 {manifest.original_length}",
+                        archive_id=archive_id,
+                        offset=offset,
+                        length=length,
+                        original_length=manifest.original_length,
+                        requested_end=exc.requested_end,
+                    ) from exc
+
+                from .reader import assemble_read
+
+                result = _map_assembly_errors(
+                    archive_id,
+                    lambda: assemble_read(
+                        data_dir=settings.data_dir,
+                        manifest=manifest,
+                        offset=offset,
+                        length=length,
+                        spool_path=spool,
+                        block_size=settings.block_size,
+                    ),
+                )
+                headers = _read_headers(
+                    served_id=manifest.archive_id,
+                    original_length=manifest.original_length,
+                    result=result,
+                    kind=manifest.layout,
+                )
+            else:
+                handover: Handover = obj
+                try:
+                    validate_range(offset, length, handover.total_length)
+                except RangeError as exc:
+                    raise ApiError(
+                        400,
+                        "range_out_of_bounds",
+                        f"交接范围 [{offset}, {offset + length}) 超出交接总长 "
+                        f"{handover.total_length}",
+                        archive_id=archive_id,
+                        offset=offset,
+                        length=length,
+                        original_length=handover.total_length,
+                        requested_end=exc.requested_end,
+                    ) from exc
+
+                result = _map_assembly_errors(
+                    archive_id,
+                    lambda: assemble_handover_read(
+                        data_dir=settings.data_dir,
+                        handover=handover,
+                        offset=offset,
+                        length=length,
+                        spool_path=spool,
+                        block_size=settings.block_size,
+                    ),
+                )
+                headers = _read_headers(
+                    served_id=handover.archive_id,
+                    original_length=handover.total_length,
+                    result=result,
+                    kind=HANDOVER_KIND,
+                )
+        except ApiError:
+            unlink_quiet(spool)
+            raise
+
+        return FileResponse(
+            path=result.spool_path,
+            media_type="application/octet-stream",
+            headers=headers,
+            background=BackgroundTask(unlink_quiet, result.spool_path),
+        )
+
+    # ------------------------------------------------------------- publish
+
+    @app.post("/publish", tags=["handover"])
+    @app.post("/api/publish", tags=["handover"])
+    @app.post("/api/v1/publish", tags=["handover"])
+    @app.post("/v1/publish", tags=["handover"])
+    @app.post("/handover/publish", tags=["handover"])
+    @app.post("/api/handover/publish", tags=["handover"])
+    @app.post("/api/v1/handover/publish", tags=["handover"])
+    @app.post("/handovers", tags=["handover"])
+    @app.post("/v1/handovers", tags=["handover"])
+    def publish_handover_api(body: PublishRequestBody) -> dict[str, Any]:
+        """Publish a new ordered cross-source handover archive.
+
+        The request names the new id and an ordered list of segments
+        ``{source_id, offset, length}`` referencing ordinary cold archives.
+        The document (small JSON references only) is persisted under the
+        handover directory so the new id survives a restart and is immediately
+        readable via ``GET /read?archive_id=<new-id>``.  No recording bytes
+        are copied.  Any occupied id / missing source / out-of-range segment
+        rejects the whole publication with no document written.
+        """
+        new_id = (
+            body.archive_id
+            or body.new_archive_id
+            or body.new_id
+            or body.handover_id
+            or body.id
+            or body.archive
+            or body.name
+        )
+        raw_segments = (
+            body.segments
+            or body.items
+            or body.clips
+            or body.parts
+            or body.ranges
+        )
+        # Normalize Pydantic models to plain dicts (dropping unused aliases)
+        # so the service layer stays JSON-dict based.
+        segment_dicts = [
+            seg.model_dump(exclude_none=True) if hasattr(seg, "model_dump") else seg
+            for seg in (raw_segments or [])
+        ]
+        segments = normalize_segments(segment_dicts)
+        handover = publish_handover(
+            data_dir=settings.data_dir,
+            handover_dir=settings.resolved_handover_dir,
+            new_id=new_id,
+            segments=segments,
+        )
+        # Make the publication immediately servable through this process; the
+        # file on disk is what a restart reloads.
+        app.state.handovers.put(handover)
+        return {
+            "ok": True,
+            "published": True,
+            "archive_id": handover.archive_id,
+            "kind": handover.kind,
+            "segment_count": len(handover.segments),
+            "original_length": handover.total_length,
+            "sources": list(handover.sources),
+            "created_at": handover.created_at,
+            "document": str(handover.path),
+            "read": (
+                f"/read?archive_id={handover.archive_id}"
+                f"&offset=0&length={handover.total_length}"
+            ),
+            "segments": handover.detail()["segment_bounds"],
+        }
 
     # Query-style routes (the shape used by the task brief and examples).
     @app.get("/read", tags=["read"])

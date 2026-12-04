@@ -1,0 +1,53 @@
+{
+  "kind": "cold-handover-v1",
+  "version": 1,
+  "archive_id": "demo-handover-v1",
+  "created_at": "2026-12-04T13:24:46.044911+00:00",
+  "original_length": 235168,
+  "segment_count": 4,
+  "segments": [
+    {
+      "source_id": "demo",
+      "offset": 100000,
+      "length": 50000
+    },
+    {
+      "source_id": "demo-recover",
+      "offset": 262144,
+      "length": 131072
+    },
+    {
+      "source_id": "demo",
+      "offset": 100000,
+      "length": 50000
+    },
+    {
+      "source_id": "demo-failed",
+      "offset": 0,
+      "length": 4096
+    }
+  ],
+  "sources": [
+    {
+      "archive_id": "demo",
+      "manifest_sha256": "b0d00d8cdc429ae12b21dcbb46ab4b5cba685dd1c60c1ac11769539fcd2d6f1e",
+      "original_length": 1000000,
+      "slice_length": 131072,
+      "stripe_count": 4
+    },
+    {
+      "archive_id": "demo-recover",
+      "manifest_sha256": "b2ac6b89360e4fc10294b146673fe0b582337d50961207e76048d5ab96bbd753",
+      "original_length": 1000000,
+      "slice_length": 131072,
+      "stripe_count": 4
+    },
+    {
+      "archive_id": "demo-failed",
+      "manifest_sha256": "e26c286c1248976617cad2138efa56bf6ac430932e296f61b4c45a82baa5c2c1",
+      "original_length": 1000000,
+      "slice_length": 131072,
+      "stripe_count": 4
+    }
+  ]
+}
